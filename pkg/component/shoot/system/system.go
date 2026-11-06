@@ -31,6 +31,7 @@ import (
 	kubeapiserverconstants "github.com/gardener/gardener/pkg/component/kubernetes/apiserver/constants"
 	corednsconstants "github.com/gardener/gardener/pkg/component/networking/coredns/constants"
 	nodelocaldnsconstants "github.com/gardener/gardener/pkg/component/networking/nodelocaldns/constants"
+	"github.com/gardener/gardener/pkg/features"
 	"github.com/gardener/gardener/pkg/utils/managedresources"
 	netutils "github.com/gardener/gardener/pkg/utils/net"
 	secretsutils "github.com/gardener/gardener/pkg/utils/secrets"
@@ -230,6 +231,7 @@ func (s *shootSystem) computeResourcesData() (map[string][]byte, error) {
 			port443     = intstr.FromInt32(kubeapiserverconstants.Port)
 			port8053    = intstr.FromInt32(corednsconstants.PortServer)
 			port10250   = intstr.FromInt32(10250)
+			port16909   = intstr.FromInt32(16909)
 			protocolUDP = corev1.ProtocolUDP
 			protocolTCP = corev1.ProtocolTCP
 
@@ -321,6 +323,25 @@ func (s *shootSystem) computeResourcesData() (map[string][]byte, error) {
 					PolicyTypes: []networkingv1.PolicyType{networkingv1.PolicyTypeEgress},
 				},
 			}
+			// allow egress traffic to the node-exporter port and protocol, following the example of the rest of the components. 
+			// No pod selector is provided, as node-exporter runs on host network.
+			// Using node CIDR was considered excessive.
+			networkPolicyAllowToNodeExporter = &networkingv1.NetworkPolicy{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "gardener.cloud--allow-to-node-exporter",
+					Namespace: metav1.NamespaceSystem,
+					Annotations: map[string]string{
+						v1beta1constants.GardenerDescription: fmt.Sprintf("Allows egress traffic to node exporter in TCP "+
+							"port 16909 for pods labeled with '%s=%s'.", v1beta1constants.LabelNetworkPolicyShootToNodeExporter,
+							v1beta1constants.LabelNetworkPolicyAllowed),
+					},
+				},
+				Spec: networkingv1.NetworkPolicySpec{
+					PodSelector: metav1.LabelSelector{MatchLabels: map[string]string{v1beta1constants.LabelNetworkPolicyShootToNodeExporter: v1beta1constants.LabelNetworkPolicyAllowed}},
+					Egress:      []networkingv1.NetworkPolicyEgressRule{{Ports: []networkingv1.NetworkPolicyPort{{Port: &port16909, Protocol: &protocolTCP}}}},
+					PolicyTypes: []networkingv1.PolicyType{networkingv1.PolicyTypeEgress},
+				},
+			}
 			networkPolicyAllowToPublicNetworks = &networkingv1.NetworkPolicy{
 				ObjectMeta: metav1.ObjectMeta{
 					Name:      "gardener.cloud--allow-to-public-networks",
@@ -364,6 +385,13 @@ func (s *shootSystem) computeResourcesData() (map[string][]byte, error) {
 			caKubeletConfigMap,
 		); err != nil {
 			return nil, err
+		}
+
+		// The node-exporter network policy is only needed when the dataplane Prometheus component is deployed.
+		if features.DefaultFeatureGate.Enabled(features.DataplanePrometheusRollout) {
+			if err := registry.Add(networkPolicyAllowToNodeExporter); err != nil {
+				return nil, err
+			}
 		}
 
 		if err := registry.Add(priorityClassResources()...); err != nil {
